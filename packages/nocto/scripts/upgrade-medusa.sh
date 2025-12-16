@@ -3,8 +3,18 @@
 # Medusa Dashboard Upgrade Script
 # This script downloads the latest version of @medusajs/dashboard and extracts it
 # while preserving custom files with NoctoSlot
+#
+# Usage:
+#   ./upgrade-medusa.sh          # Run upgrade without TypeScript check
+#   ./upgrade-medusa.sh --check  # Run upgrade and verify excluded files for errors
 
 set -e
+
+# Parse command line arguments
+RUN_CHECK=false
+if [[ "$1" == "--check" ]]; then
+    RUN_CHECK=true
+fi
 
 # Colors for messages
 RED='\033[0;31m'
@@ -270,3 +280,163 @@ echo ""
 echo -e "${YELLOW}⚠️  Don't forget to run:${NC}"
 echo -e "   ${YELLOW}npm install${NC} or ${YELLOW}yarn install${NC} to update dependencies"
 echo ""
+
+# Optional Step 10: Run TypeScript check on excluded files
+if [ "$RUN_CHECK" = true ]; then
+    echo -e "${GREEN}═══════════════════════════════════════════════════════════════${NC}"
+    echo -e "${GREEN}🔍 Running TypeScript check on excluded files (--check mode)...${NC}"
+    echo -e "${GREEN}═══════════════════════════════════════════════════════════════${NC}"
+    echo ""
+    
+    # Collect all excluded files
+    ALL_EXCLUDED_FILES=()
+    for file in "${MANUAL_EXCLUSIONS[@]}"; do
+        if [ -f "$NOCTO_SRC/$file" ]; then
+            ALL_EXCLUDED_FILES+=("$NOCTO_SRC/$file")
+        fi
+    done
+    
+    for file in "${NOCTOSLOT_EXCLUSIONS[@]}"; do
+        if [ -f "$NOCTO_SRC/$file" ]; then
+            ALL_EXCLUDED_FILES+=("$NOCTO_SRC/$file")
+        fi
+    done
+    
+    if [ ${#ALL_EXCLUDED_FILES[@]} -eq 0 ]; then
+        echo -e "${GREEN}✓ No excluded files to check${NC}"
+    else
+        echo -e "  ${YELLOW}→${NC} Checking ${#ALL_EXCLUDED_FILES[@]} excluded file(s)..."
+        
+        # Check if we're in the nocto package directory
+        NOCTO_DIR="$PROJECT_ROOT/packages/nocto"
+        
+        # Check if TypeScript compiler is available
+        if command -v npx &> /dev/null && [ -f "$NOCTO_DIR/tsconfig.json" ]; then
+            echo -e "  ${YELLOW}→${NC} Running TypeScript compilation check (this may take a moment)..."
+            echo -e "  ${YELLOW}→${NC} Working directory: $NOCTO_DIR"
+            
+            # Save current directory
+            ORIGINAL_DIR=$(pwd)
+            
+            # Run TypeScript compiler
+            cd "$NOCTO_DIR" || {
+                echo -e "${RED}❌ Failed to change to $NOCTO_DIR${NC}"
+                cd "$ORIGINAL_DIR"
+                exit 1
+            }
+            
+            TSC_OUTPUT=$(npx tsc --noEmit --pretty false 2>&1 || true)
+            
+            # Return to original directory
+            cd "$ORIGINAL_DIR"
+            
+            # Debug: show if TSC found any errors
+            if [ -n "$TSC_OUTPUT" ]; then
+                echo -e "  ${YELLOW}→${NC} TypeScript output captured ($(echo "$TSC_OUTPUT" | wc -l) lines)"
+            else
+                echo -e "  ${GREEN}→${NC} No TypeScript errors found in the project"
+            fi
+            
+            # Collect errors for each excluded file
+            LINT_ERRORS=0
+            ERRORS_FILE="$TEMP_DIR/errors_summary.txt"
+            OK_FILES="$TEMP_DIR/ok_files.txt"
+            > "$ERRORS_FILE"  # Clear file
+            > "$OK_FILES"     # Clear file
+            
+            echo -e "  ${YELLOW}→${NC} Analyzing errors for excluded files..."
+            
+            for file_path in "${ALL_EXCLUDED_FILES[@]}"; do
+                rel_path="${file_path#$NOCTO_SRC/}"
+                
+                # Extract errors for this specific file
+                FILE_ERROR_OUTPUT=$(echo "$TSC_OUTPUT" | grep "$rel_path" || true)
+                
+                if [ -n "$FILE_ERROR_OUTPUT" ]; then
+                    echo "=== $rel_path ===" >> "$ERRORS_FILE"
+                    echo "$FILE_ERROR_OUTPUT" >> "$ERRORS_FILE"
+                    echo "" >> "$ERRORS_FILE"
+                    LINT_ERRORS=$((LINT_ERRORS + 1))
+                else
+                    echo "$rel_path" >> "$OK_FILES"
+                fi
+            done
+            
+            echo -e "  ${YELLOW}→${NC} Analysis complete: $LINT_ERRORS file(s) with errors"
+            
+            echo ""
+            echo -e "  ${YELLOW}→${NC} Preparing results display..."
+            echo ""
+            echo -e "${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+            echo -e "${GREEN}                    TypeScript Check Results                    ${NC}"
+            echo -e "${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+            echo ""
+            
+            # Show files without errors first
+            if [ -s "$OK_FILES" ]; then
+                OK_COUNT=$(wc -l < "$OK_FILES")
+                echo -e "${GREEN}✓ Files without errors ($OK_COUNT):${NC}"
+                while IFS= read -r file; do
+                    echo -e "  ${GREEN}✓${NC} $file"
+                done < "$OK_FILES"
+                echo ""
+            fi
+            
+            # Show files with errors
+            if [ $LINT_ERRORS -gt 0 ] && [ -f "$ERRORS_FILE" ]; then
+                echo -e "${RED}✗ Files with errors (${LINT_ERRORS}):${NC}"
+                echo ""
+                
+                # Parse the errors file with simpler approach
+                current_file=""
+                error_count=0
+                
+                while IFS= read -r line || [ -n "$line" ]; do
+                    # Check if line is a file marker
+                    if echo "$line" | grep -q "^=== .* ===$"; then
+                        # New file section
+                        if [ -n "$current_file" ]; then
+                            echo ""
+                        fi
+                        current_file=$(echo "$line" | sed 's/^=== \(.*\) ===$/\1/')
+                        echo -e "  ${RED}✗ $current_file${NC}"
+                        error_count=0
+                    elif [ -n "$line" ] && [ -n "$current_file" ]; then
+                        # Error line
+                        if [ $error_count -lt 10 ]; then
+                            # Show the error (trim long lines)
+                            error_msg=$(echo "$line" | cut -c1-120)
+                            echo -e "     ${YELLOW}│${NC} $error_msg"
+                            error_count=$((error_count + 1))
+                        fi
+                    fi
+                done < "$ERRORS_FILE"
+                
+                echo ""
+                echo -e "${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+                echo -e "${RED}❌ Summary: $LINT_ERRORS file(s) with TypeScript errors${NC}"
+                echo -e "${YELLOW}   These files have broken imports or type issues after the upgrade${NC}"
+                echo -e "${YELLOW}   Please review and fix these files manually before building${NC}"
+                echo -e "${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+            else
+                echo -e "${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+                echo -e "${GREEN}✅ All excluded files passed TypeScript check!${NC}"
+                echo -e "${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+            fi
+            
+            echo -e "  ${YELLOW}→${NC} Check complete!"
+        else
+            echo -e "  ${YELLOW}→${NC} TypeScript not available, skipping lint check"
+            echo -e "  ${YELLOW}→${NC} Run 'yarn build' manually to check for errors"
+        fi
+    fi
+    
+    echo ""
+    echo -e "${GREEN}✓ TypeScript check section completed${NC}"
+    echo ""
+else
+    echo -e "${YELLOW}💡 Tip: Run with --check to verify excluded files for TypeScript errors${NC}"
+    echo ""
+fi
+
+echo -e "${GREEN}✓ Script execution completed${NC}"
